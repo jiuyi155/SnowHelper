@@ -1,0 +1,54 @@
+name: Build Terminus IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          set -x
+          sw_vers
+          ls /Applications | grep -i xcode || true
+          xcodebuild -version
+          xcodebuild -showsdks || true
+          xcodebuild -list -project Terminus.xcodeproj || true
+      - name: Prepare kernelcache placeholder (replace with your own 24A435 kernelcache for runtime use)
+        run: |
+          mkdir -p resources
+          if [ ! -f resources/kernelcache ]; then
+            # placeholder kernelcache
+            : > resources/kernelcache
+          fi
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project Terminus.xcodeproj -scheme Terminus -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 build 2>&1 | tee build.log
+      - name: Package IPA
+        run: |
+          set -eux
+          APP=$(find build -name Terminus.app -type d | head -1)
+          test -n "$APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -r ../Terminus.ipa Payload
+          ls -la ../Terminus.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Terminus-ipa
+          path: Terminus.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore

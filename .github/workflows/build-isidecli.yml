@@ -1,0 +1,29 @@
+name: Build isidecli
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Clone isideload
+        shell: pwsh
+        run: git clone --depth 1 https://github.com/nab138/isideload isideload
+      - name: Patch non-interactive team and cert defaults
+        shell: pwsh
+        run: |
+          $p = 'isideload/examples/cli/src/utils/account.rs'
+          $c = Get-Content -Raw $p
+          $c = $c.Replace('.team_selection(TeamSelection::PromptOnce(team_selection_prompt))', '.team_selection(TeamSelection::First)')
+          $c = $c.Replace('.max_certs_behavior(MaxCertsBehavior::Prompt(cert_selection_prompt))', '.max_certs_behavior(MaxCertsBehavior::<MaxCertsCallbackBox>::Revoke)')
+          Set-Content -NoNewline -Path $p -Value $c
+          Select-String -Path $p -Pattern 'team_selection|max_certs_behavior'
+      - name: Build
+        run: cargo build --release -p isidecli --manifest-path isideload/Cargo.toml
+      - uses: actions/upload-artifact@v4
+        with:
+          name: isidecli-windows
+          path: isideload/target/release/isidecli.exe
+          if-no-files-found: error
