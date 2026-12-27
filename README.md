@@ -1,5 +1,7 @@
 # SnowHelper ❄
 
+**简体中文** | [English](README_EN.md)
+
 **在未越狱的 iPhone 主屏 / 锁屏 / Dock 上复刻越狱插件 Stella 的 3D 降雪效果。**
 
 作者：[GitHub @jiuyi155](https://github.com/jiuyi155)
