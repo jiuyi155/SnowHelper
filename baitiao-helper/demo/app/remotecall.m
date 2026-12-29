@@ -6316,10 +6316,10 @@ out:
 // ===========================================================================
 int rc_run_baitiao(int action)
 {
-    NSLog(@"[rc] BUILD baitiao-2-corn %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD baitiao-3-corn %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "hide" : action == 2 ? "corn" : "restore");
     {
-        NSString *ver = [NSString stringWithFormat:@"baitiao-2-corn %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"baitiao-3-corn %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
@@ -6502,128 +6502,158 @@ int rc_run_baitiao(int action)
           app, wins, (unsigned long long)nwins);
     if (!wins || nwins > 64) goto out_sess;
 
-    // BFS over every window's view tree (grabber sits shallow in its own
-    // overlay window; caps + watchdog slices bound the walk).
-    enum { BT_QUEUE_MAX = 8192, BT_VISIT_MAX = 6000, BT_DEPTH_MAX = 16 };
+    // Per-window shallow BFS: the grabber lives near the top of its own
+    // small overlay window, while other windows (home screen etc.) have
+    // huge trees. Each rc_msg costs ~0.5s on device, so probe each
+    // window's root subview count, search smallest windows first, and cap
+    // depth/visited per window. (baitiao-2 walked all windows interleaved
+    // to depth 16 / 6000 visits and timed out before reaching it.)
+    enum { BT_QUEUE_MAX = 1024, BT_VISIT_PER_WIN = 300, BT_DEPTH_MAX = 6,
+           BT_WIN_MAX = 64 };
     static uint64_t queueView[BT_QUEUE_MAX];
     static int queueDepth[BT_QUEUE_MAX];
-    int qHead = 0, qTail = 0;
-    for (uint64_t i = 0; i < nwins; i++) {
+    uint64_t winPtr[BT_WIN_MAX];
+    uint64_t winSubs[BT_WIN_MAX];
+    int nWin = 0;
+    for (uint64_t i = 0; i < nwins && nWin < BT_WIN_MAX; i++) {
         uint64_t w = rc_msg(&s, wins, "objectAtIndex:", 1, i, 0, 0, 0);
-        if (w && qTail < BT_QUEUE_MAX) {
-            queueView[qTail] = w; queueDepth[qTail] = 0; qTail++;
+        if (!w) continue;
+        uint64_t subs = rc_msg(&s, w, "subviews", 0, 0, 0, 0, 0);
+        uint64_t n = subs ? rc_msg(&s, subs, "count", 0, 0, 0, 0, 0) : 9999;
+        winPtr[nWin] = w; winSubs[nWin] = n; nWin++;
+        NSLog(@"[rc] baitiao: win %d ptr=%#llx rootSubs=%llu",
+              nWin - 1, w, (unsigned long long)n);
+    }
+    // insertion sort by root subview count, smallest first
+    for (int i = 1; i < nWin; i++) {
+        uint64_t wp = winPtr[i], wn = winSubs[i];
+        int j = i - 1;
+        while (j >= 0 && winSubs[j] > wn) {
+            winPtr[j + 1] = winPtr[j]; winSubs[j + 1] = winSubs[j]; j--;
         }
+        winPtr[j + 1] = wp; winSubs[j + 1] = wn;
     }
     double sliceStart = rc_mono_now();
-    while (qHead < qTail && visited < BT_VISIT_MAX) {
-        uint64_t view = queueView[qHead];
-        int depth = queueDepth[qHead];
-        qHead++;
-        visited++;
-        if ((visited & 63) == 0 && rc_mono_now() - sliceStart > 12.0) {
-            if (!rc_pause_slice(&s)) {
-                NSLog(@"[rc] baitiao: pause slice failed");
-                goto out_sess;
-            }
-            sliceStart = rc_mono_now();
-        }
-        BOOL isGrabber = NO;
-        if (grabberCls)
-            isGrabber = rc_msg(&s, view, "isKindOfClass:", 1, grabberCls,
-                               0, 0, 0) != 0;
-        if (!isGrabber && pillCls)
-            isGrabber = rc_msg(&s, view, "isKindOfClass:", 1, pillCls,
-                               0, 0, 0) != 0;
-        if (isGrabber) {
-            // Drop any corn view from a previous apply first, whichever
-            // action this is (tag 0xC04B = "corn" marker).
-            uint64_t oldCorn = rc_msg(&s, view, "viewWithTag:", 1,
-                                      0xC04B, 0, 0, 0);
-            if (oldCorn && oldCorn != view) {
-                rc_msg(&s, oldCorn, "removeFromSuperview", 0, 0, 0, 0, 0);
-                NSLog(@"[rc] baitiao: removed old corn %#llx", oldCorn);
-            }
-            rc_msg(&s, view, "setHidden:", 1, action == 0 ? 1 : 0, 0, 0, 0);
-            uint64_t layer = rc_msg(&s, view, "layer", 0, 0, 0, 0, 0);
-            if (layer) {
-                rc_session_call(&s, strtofFn,
-                    (uint64_t[]){buf + (action == 0 ? offZero : offOne), 0},
-                    2, 8000);
-                rc_msg(&s, layer, "setOpacity:", 0, 0, 0, 0, 0);
-            }
-            if (action == 2 && cornImg) {
-                // Grabber bounds via the snow path's leftover-register
-                // trick: bounds leaves the CGRect in d0-d3, then
-                // CGRectGetWidth/Height + lround read it back.
-                int64_t gw = 134, gh = 5;
-                if (rectWGetFn && lroundFn) {
-                    rc_msg(&s, view, "bounds", 0, 0, 0, 0, 0);
-                    rc_session_call(&s, rectWGetFn, NULL, 0, 8000);
-                    int64_t w = (int64_t)rc_session_call(&s, lroundFn,
-                                                         NULL, 0, 8000);
-                    if (w >= 40 && w <= 600) gw = w;
+    for (int wi = 0; wi < nWin; wi++) {
+        int qHead = 0, qTail = 0, winVisited = 0, winFound = 0;
+        queueView[qTail] = winPtr[wi]; queueDepth[qTail] = 0; qTail++;
+        while (qHead < qTail && winVisited < BT_VISIT_PER_WIN) {
+            uint64_t view = queueView[qHead];
+            int depth = queueDepth[qHead];
+            qHead++;
+            visited++; winVisited++;
+            if ((visited & 31) == 0 && rc_mono_now() - sliceStart > 12.0) {
+                if (!rc_pause_slice(&s)) {
+                    NSLog(@"[rc] baitiao: pause slice failed");
+                    goto out_sess;
                 }
-                if (rectHGetFn && lroundFn) {
-                    rc_msg(&s, view, "bounds", 0, 0, 0, 0, 0);
-                    rc_session_call(&s, rectHGetFn, NULL, 0, 8000);
-                    int64_t h = (int64_t)rc_session_call(&s, lroundFn,
-                                                         NULL, 0, 8000);
-                    if (h >= 1 && h <= 200) gh = h;
+                sliceStart = rc_mono_now();
+            }
+            BOOL isGrabber = NO;
+            if (grabberCls)
+                isGrabber = rc_msg(&s, view, "isKindOfClass:", 1,
+                                   grabberCls, 0, 0, 0) != 0;
+            else if (pillCls)
+                isGrabber = rc_msg(&s, view, "isKindOfClass:", 1, pillCls,
+                                   0, 0, 0) != 0;
+            if (isGrabber) {
+                // Drop any corn view from a previous apply first, whichever
+                // action this is (tag 0xC04B = "corn" marker).
+                uint64_t oldCorn = rc_msg(&s, view, "viewWithTag:", 1,
+                                          0xC04B, 0, 0, 0);
+                if (oldCorn && oldCorn != view) {
+                    rc_msg(&s, oldCorn, "removeFromSuperview", 0, 0, 0, 0, 0);
+                    NSLog(@"[rc] baitiao: removed old corn %#llx", oldCorn);
                 }
-                double cornW = gw * 1.4;
-                if (cornW < 150) cornW = 150;
-                if (cornW > 210) cornW = 210;
-                double cornH = cornW * 113.0 / 720.0;  // cornbar.png ratio
-                double rect[4] = { (gw - cornW) / 2.0, (gh - cornH) / 2.0,
-                                   cornW, cornH };
-                sh_spill(&s, setjmpFn, buf + offRect, rect, sizeof(rect));
-                uint64_t iv = rc_msg(&s, ivCls, "alloc", 0, 0, 0, 0, 0);
-                iv = iv ? rc_msg(&s, iv, "initWithImage:", 1, cornImg,
-                                 0, 0, 0) : 0;
-                if (iv) {
-                    rc_msg(&s, iv, "setTag:", 1, 0xC04B, 0, 0, 0);
-                    // UIViewContentModeScaleAspectFit = 1
-                    rc_msg(&s, iv, "setContentMode:", 1, 1, 0, 0, 0);
-                    rc_msg(&s, iv, "setUserInteractionEnabled:", 1, 0,
-                           0, 0, 0);
-                    // flexible L/R/T/B margins: stay centered on resize
-                    rc_msg(&s, iv, "setAutoresizingMask:", 1, 45, 0, 0, 0);
-                    uint64_t v = rc_session_call(&s, g_rcMsgSend,
-                        (uint64_t[]){valCls,
-                            rc_sell("valueWithBytes:objCType:"),
-                            buf + offRect, buf + offRectType}, 4, 8000);
-                    if (v) {
-                        rc_session_call(&s, g_rcMsgSend, (uint64_t[]){
-                            v, rc_sell("CGRectValue")}, 2, 8000);
-                        rc_session_call(&s, g_rcMsgSend, (uint64_t[]){
-                            iv, rc_sell("setFrame:")}, 2, 8000);
+                rc_msg(&s, view, "setHidden:", 1, action == 0 ? 1 : 0, 0, 0, 0);
+                uint64_t layer = rc_msg(&s, view, "layer", 0, 0, 0, 0, 0);
+                if (layer) {
+                    rc_session_call(&s, strtofFn,
+                        (uint64_t[]){buf + (action == 0 ? offZero : offOne), 0},
+                        2, 8000);
+                    rc_msg(&s, layer, "setOpacity:", 0, 0, 0, 0, 0);
+                }
+                if (action == 2 && cornImg) {
+                    // Grabber bounds via the snow path's leftover-register
+                    // trick: bounds leaves the CGRect in d0-d3, then
+                    // CGRectGetWidth/Height + lround read it back.
+                    int64_t gw = 134, gh = 5;
+                    if (rectWGetFn && lroundFn) {
+                        rc_msg(&s, view, "bounds", 0, 0, 0, 0, 0);
+                        rc_session_call(&s, rectWGetFn, NULL, 0, 8000);
+                        int64_t w = (int64_t)rc_session_call(&s, lroundFn,
+                                                             NULL, 0, 8000);
+                        if (w >= 40 && w <= 600) gw = w;
                     }
-                    rc_msg(&s, view, "addSubview:", 1, iv, 0, 0, 0);
-                    cornInstalled++;
-                    NSLog(@"[rc] baitiao: corn iv=%#llx on grabber %#llx "
-                          "bounds=%lldx%lld frame=%.0fx%.0f",
-                          iv, view, (long long)gw, (long long)gh,
-                          cornW, cornH);
+                    if (rectHGetFn && lroundFn) {
+                        rc_msg(&s, view, "bounds", 0, 0, 0, 0, 0);
+                        rc_session_call(&s, rectHGetFn, NULL, 0, 8000);
+                        int64_t h = (int64_t)rc_session_call(&s, lroundFn,
+                                                             NULL, 0, 8000);
+                        if (h >= 1 && h <= 200) gh = h;
+                    }
+                    double cornW = gw * 1.4;
+                    if (cornW < 150) cornW = 150;
+                    if (cornW > 210) cornW = 210;
+                    double cornH = cornW * 113.0 / 720.0;  // cornbar.png ratio
+                    double rect[4] = { (gw - cornW) / 2.0, (gh - cornH) / 2.0,
+                                       cornW, cornH };
+                    sh_spill(&s, setjmpFn, buf + offRect, rect, sizeof(rect));
+                    uint64_t iv = rc_msg(&s, ivCls, "alloc", 0, 0, 0, 0, 0);
+                    iv = iv ? rc_msg(&s, iv, "initWithImage:", 1, cornImg,
+                                     0, 0, 0) : 0;
+                    if (iv) {
+                        rc_msg(&s, iv, "setTag:", 1, 0xC04B, 0, 0, 0);
+                        // UIViewContentModeScaleAspectFit = 1
+                        rc_msg(&s, iv, "setContentMode:", 1, 1, 0, 0, 0);
+                        rc_msg(&s, iv, "setUserInteractionEnabled:", 1, 0,
+                               0, 0, 0);
+                        // flexible L/R/T/B margins: stay centered on resize
+                        rc_msg(&s, iv, "setAutoresizingMask:", 1, 45, 0, 0, 0);
+                        uint64_t v = rc_session_call(&s, g_rcMsgSend,
+                            (uint64_t[]){valCls,
+                                rc_sell("valueWithBytes:objCType:"),
+                                buf + offRect, buf + offRectType}, 4, 8000);
+                        if (v) {
+                            rc_session_call(&s, g_rcMsgSend, (uint64_t[]){
+                                v, rc_sell("CGRectValue")}, 2, 8000);
+                            rc_session_call(&s, g_rcMsgSend, (uint64_t[]){
+                                iv, rc_sell("setFrame:")}, 2, 8000);
+                        }
+                        rc_msg(&s, view, "addSubview:", 1, iv, 0, 0, 0);
+                        cornInstalled++;
+                        NSLog(@"[rc] baitiao: corn iv=%#llx on grabber %#llx "
+                              "bounds=%lldx%lld frame=%.0fx%.0f",
+                              iv, view, (long long)gw, (long long)gh,
+                              cornW, cornH);
+                    }
+                }
+                found++; winFound++;
+                NSLog(@"[rc] baitiao: %s grabber view %#llx (depth %d)",
+                      action == 0 ? "hid" : action == 2 ? "corned" : "restored",
+                      view, depth);
+                continue;  // pill is inside; no need to descend
+            }
+            if (depth >= BT_DEPTH_MAX) continue;
+            uint64_t subs = rc_msg(&s, view, "subviews", 0, 0, 0, 0, 0);
+            if (!subs) continue;
+            uint64_t n = rc_msg(&s, subs, "count", 0, 0, 0, 0, 0);
+            if (n > 256) n = 256;
+            for (uint64_t i = 0; i < n; i++) {
+                uint64_t sub = rc_msg(&s, subs, "objectAtIndex:", 1, i,
+                                      0, 0, 0);
+                if (sub && qTail < BT_QUEUE_MAX) {
+                    queueView[qTail] = sub;
+                    queueDepth[qTail] = depth + 1;
+                    qTail++;
                 }
             }
-            found++;
-            NSLog(@"[rc] baitiao: %s grabber view %#llx (depth %d)",
-                  action == 0 ? "hid" : action == 2 ? "corned" : "restored",
-                  view, depth);
-            continue;  // pill is inside; no need to descend
         }
-        if (depth >= BT_DEPTH_MAX) continue;
-        uint64_t subs = rc_msg(&s, view, "subviews", 0, 0, 0, 0, 0);
-        if (!subs) continue;
-        uint64_t n = rc_msg(&s, subs, "count", 0, 0, 0, 0, 0);
-        if (n > 512) n = 512;
-        for (uint64_t i = 0; i < n; i++) {
-            uint64_t sub = rc_msg(&s, subs, "objectAtIndex:", 1, i, 0, 0, 0);
-            if (sub && qTail < BT_QUEUE_MAX) {
-                queueView[qTail] = sub; queueDepth[qTail] = depth + 1;
-                qTail++;
-            }
-        }
+        NSLog(@"[rc] baitiao: win %d done visited=%d found=%d "
+              "(rootSubs=%llu totalVisited=%d totalFound=%d)",
+              wi, winVisited, winFound,
+              (unsigned long long)winSubs[wi], visited, found);
+        if (found > 0 && action == 2 && cornInstalled > 0) break;
     }
     NSLog(@"[rc] baitiao: visited=%d found=%d corn=%d action=%d",
           visited, found, cornInstalled, action);
