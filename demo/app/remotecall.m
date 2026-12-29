@@ -5709,16 +5709,17 @@ out_sess:
 
 int rc_run_snow(int action)
 {
-    NSLog(@"[rc] BUILD snowhelper-5 %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD snowhelper-6-probe %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "apply" : "stop");
     {
-        NSString *ver = [NSString stringWithFormat:@"snowhelper-5 %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"snowhelper-6-probe %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
                 stringByAppendingPathComponent:@"Documents/probe-ver.txt"]
              atomically:YES];
     }
+    rc_probe_physmap_v1(0);
     int r = rc_run_snow_action(action);
     NSLog(@"[rc] snow: rc_run_snow finished r=%d", r);
     return r;
