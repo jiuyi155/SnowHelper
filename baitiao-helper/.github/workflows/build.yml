@@ -22,15 +22,15 @@ jobs:
             base64 -D -i "$f" -o "${f%.b64}"
             ls -la "${f%.b64}"
           done
-      - name: Prepare kernelcache placeholder
+      - name: Restore bundled kernelcache (iPhone14,5 / 24A435)
         run: |
-          mkdir -p resources
-          if [ ! -f resources/kernelcache ]; then
-            # Placeholder only, to satisfy the Xcode project. The app
-            # ignores tiny bundled kernelcaches and downloads the
-            # exact-build image on first run instead.
-            : > resources/kernelcache
-          fi
+          set -eux
+          # Real kernelcache, stored as base64 chunks, is bundled
+          # directly into the IPA. No runtime download, no manual swap.
+          cat resources/kernelcache.b64chunk.* | base64 -D -o resources/kernelcache
+          ls -la resources/kernelcache
+          test "$(stat -f%z resources/kernelcache)" = "21124071"
+          echo "b7cb26ea2475859c8bce35c9089143bc9256f16f27ba886fdd7c94f77d4f144e  resources/kernelcache" | shasum -a 256 -c -
       - name: Build
         run: |
           set -o pipefail
@@ -44,10 +44,12 @@ jobs:
           set -eux
           APP=$(find build -name Terminus.app -type d | head -1)
           test -n "$APP"
+          test "$(stat -f%z "$APP/kernelcache")" = "21124071"
           mkdir -p out/Payload
           cp -R "$APP" out/Payload/
           cd out && zip -r ../BaitiaoHelper.ipa Payload
           ls -la ../BaitiaoHelper.ipa
+          unzip -l ../BaitiaoHelper.ipa | grep kernelcache
       - uses: actions/upload-artifact@v4
         with:
           name: BaitiaoHelper-ipa

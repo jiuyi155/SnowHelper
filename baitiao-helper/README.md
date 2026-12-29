@@ -47,6 +47,7 @@ GitHub Actions 云构建（`.github/workflows/build.yml`），产物是
 二进制资源（`.hwx` 模板、图标）在仓库里以 base64 文本存放
 （`*.b64`），CI 构建前解码还原。
 
-`resources/kernelcache` 在 CI 里只是空占位文件（满足 Xcode 工程引用）；
-App 会忽略这种小占位文件，首次运行时联网下载与当前机型 / build
-完全匹配的 kernelcache，所以装好直接用，不需要手动换文件。
+iPhone14,5 / 24A435 的真 kernelcache 以 base64 分片
+（`resources/kernelcache.b64chunk.*`）存放在仓库里，CI 构建前
+拼回并校验 SHA-256 后直接打进 IPA，装好直接用，不需要联网
+下载，也不需要手动换文件。

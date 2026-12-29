@@ -308,7 +308,7 @@ static UIColor *BTColor(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
 
     self.status = [self label:@"点「换成玉米条」即可。锁屏不用重新套用；"
                                "respring 或重启后需要再点一次。\n"
-                               "首次运行需联网下载对应版本的 kernelcache。"
+                               "kernelcache 已内置，装好直接用。"
                            size:13 weight:UIFontWeightMedium
                           color:[UIColor colorWithWhite:1 alpha:0.66]];
     self.status.numberOfLines = 0;
