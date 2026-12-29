@@ -16,6 +16,7 @@
 #import <mach/mach_port.h>
 #import <pthread.h>
 #import <dlfcn.h>
+#import <objc/runtime.h>
 #import <string.h>
 #import <stdlib.h>
 #import <sys/sysctl.h>
@@ -6298,6 +6299,177 @@ out:
     return ok ? 0 : -1;
 }
 
+
+// ---- baitiao-4: physmap-local view-tree walk ------------------------------
+// Each RemoteCall rc_msg costs ~0.5-1s on device (exception round trip) and
+// eventually times out / drags SpringBoard into a respring, so searching the
+// view tree remotely (baitiao-2/3) never reaches the grabber.  Instead walk
+// the tree by reading SpringBoard memory directly through the kernel physmap
+// (rc_pmb_ctx / rc_cyl_pread, same mechanism as the Cylinder code): isa
+// comparison instead of isKindOfClass:, _subviews ivar + NSArray buffer reads
+// instead of subviews/count/objectAtIndex:.  Zero remote calls during search;
+// RemoteCall is only used afterwards to attach the corn view (~20 calls).
+// NSArray/UIView layouts are self-calibrated at runtime in our own process
+// (same iOS build), so no hard-coded userland offsets.
+typedef struct { uint64_t cls; int countOff; int bufOff; } bt_arr_layout;
+static bt_arr_layout g_btArr[4];
+static int g_btArrN;
+static int g_btSubviewsOff = -1;
+// page-translation cache: page VA -> physmap VA
+#define BT_PCACHE 512
+static uint64_t g_btPCachePage[BT_PCACHE], g_btPCachePhys[BT_PCACHE];
+
+static uint64_t bt_xlate(rc_pmb_ctx *c, uint64_t va)
+{
+    uint64_t page = va & ~0x3fffULL;
+    unsigned slot = (unsigned)((page >> 14) & (BT_PCACHE - 1));
+    if (g_btPCachePage[slot] == page && g_btPCachePhys[slot])
+        return g_btPCachePhys[slot] + (va & 0x3fffULL);
+    // quiet page-table walk (rc_pmb_walk logs every level; too chatty here)
+    uint64_t tte = kread64(c->pmap);
+    if (!rc_pmb_in_physmap(tte, c->pbase, c->pend)) return 0;
+    static const int shifts[3] = { 36, 25, 14 };
+    uint64_t table = tte;
+    for (int lvl = 0; lvl < 3; lvl++) {
+        uint64_t ea = table + ((va >> shifts[lvl]) & 0x7ffULL) * 8;
+        if (!rc_pmb_in_physmap(ea, c->pbase, c->pend)) return 0;
+        uint64_t e = kread64(ea);
+        uint64_t fpa = e & 0x0000fffffffff000ULL;
+        unsigned t = (unsigned)(e & 3);
+        if (lvl < 2 && (e & 1) && t == 1) {
+            uint64_t offmask = (lvl == 0) ? ((1ULL << 36) - 1)
+                                          : ((1ULL << 25) - 1);
+            uint64_t phys = ((fpa & ~offmask) | (va & offmask)) + c->delta;
+            if (!rc_pmb_in_physmap(phys, c->pbase, c->pend)) return 0;
+            return phys;
+        }
+        if (lvl == 2 && t == 3) {
+            uint64_t phys = fpa + c->delta + (va & 0x3fffULL);
+            if (!rc_pmb_in_physmap(phys, c->pbase, c->pend)) return 0;
+            g_btPCachePage[slot] = page;
+            g_btPCachePhys[slot] = fpa + c->delta;
+            return phys;
+        }
+        if (!(e & 1) || t != 3) return 0;
+        table = fpa + c->delta;
+        if (!rc_pmb_in_physmap(table, c->pbase, c->pend)) return 0;
+    }
+    return 0;
+}
+
+static int bt_pread(rc_pmb_ctx *c, uint64_t va, void *buf, size_t len)
+{
+    uint8_t *out = (uint8_t *)buf;
+    while (len) {
+        size_t chunk = 0x4000 - (size_t)(va & 0x3fffULL);
+        if (chunk > len) chunk = len;
+        uint64_t phys = bt_xlate(c, va);
+        if (!phys) return -1;
+        if (kreadbuf(phys, out, chunk) != 0) return -2;
+        out += chunk; va += chunk; len -= chunk;
+    }
+    return 0;
+}
+static uint64_t bt_pread64(rc_pmb_ctx *c, uint64_t va)
+{
+    uint64_t v = 0;
+    return bt_pread(c, va, &v, 8) == 0 ? v : 0;
+}
+static BOOL bt_ptr_ok(uint64_t p)
+{
+    return p >= 0x100000000ULL && p < 0x8000000000ULL && !(p & 7);
+}
+static uint64_t bt_isa(rc_pmb_ctx *c, uint64_t obj)
+{
+    if (!bt_ptr_ok(obj)) return 0;
+    return bt_pread64(c, obj) & 0x00007ffffffffff8ULL;
+}
+static BOOL bt_is_kind(rc_pmb_ctx *c, uint64_t obj, uint64_t target)
+{
+    uint64_t cls = bt_isa(c, obj);
+    for (int i = 0; i < 24 && cls; i++) {
+        if (cls == target) return YES;
+        cls = bt_pread64(c, cls + 8) & 0x00007ffffffffff8ULL;
+    }
+    return NO;
+}
+
+// Calibrate one NSArray flavour from a local instance with known contents.
+static void bt_calibrate_array(id arr, id s0, id s1, id s2)
+{
+    if (g_btArrN >= 4) return;
+    uint64_t *mem = (uint64_t *)(__bridge void *)arr;
+    bt_arr_layout lay = { mem[0] & 0x00007ffffffffff8ULL, -1, -1 };
+    for (int off = 8; off <= 0x38; off += 8) {
+        uint64_t v = mem[off / 8];
+        if (v == 3 && lay.countOff < 0) lay.countOff = off;
+        if (bt_ptr_ok(v)) {
+            uint64_t *buf = (uint64_t *)(uintptr_t)v;
+            if (buf[0] == (uint64_t)(__bridge void *)s0 &&
+                buf[1] == (uint64_t)(__bridge void *)s1 &&
+                buf[2] == (uint64_t)(__bridge void *)s2)
+                lay.bufOff = off;
+        }
+    }
+    NSLog(@"[rc] baitiao: arr layout cls=%#llx countOff=%d bufOff=%d",
+          lay.cls, lay.countOff, lay.bufOff);
+    if (lay.bufOff >= 0) g_btArr[g_btArrN++] = lay;
+}
+
+static BOOL bt_calibrate(void)
+{
+    if (g_btArrN && g_btSubviewsOff >= 0) return YES;
+    id s0 = [NSObject new], s1 = [NSObject new], s2 = [NSObject new];
+    bt_calibrate_array(@[s0, s1, s2], s0, s1, s2);
+    bt_calibrate_array([NSMutableArray arrayWithObjects:s0, s1, s2, nil],
+                       s0, s1, s2);
+    // UIView._subviews ivar offset via runtime introspection (local class,
+    // same layout in SpringBoard).
+    Class uv = objc_getClass("UIView");
+    unsigned n = 0;
+    Ivar *ivs = uv ? class_copyIvarList(uv, &n) : NULL;
+    for (unsigned i = 0; i < n; i++) {
+        const char *nm = ivar_getName(ivs[i]);
+        if (nm && !strcmp(nm, "_subviews"))
+            g_btSubviewsOff = (int)ivar_getOffset(ivs[i]);
+    }
+    if (ivs) free(ivs);
+    NSLog(@"[rc] baitiao: calibrate arrLayouts=%d subviewsOff=%d",
+          g_btArrN, g_btSubviewsOff);
+    return g_btArrN > 0 && g_btSubviewsOff >= 0;
+}
+
+// Read NSArray elements from SpringBoard memory. Returns count or -1.
+static int bt_array_elems(rc_pmb_ctx *c, uint64_t arr, uint64_t *out,
+                          int max)
+{
+    if (!bt_ptr_ok(arr)) return -1;
+    uint64_t isa = bt_isa(c, arr);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < g_btArrN; i++) {
+            if (pass == 0 && g_btArr[i].cls != isa) continue;
+            uint64_t buf = bt_pread64(c, arr + g_btArr[i].bufOff);
+            uint64_t cnt = g_btArr[i].countOff >= 0
+                ? bt_pread64(c, arr + g_btArr[i].countOff) : 0;
+            if (!bt_ptr_ok(buf) || cnt > 8192) continue;
+            int n = (int)(cnt < (uint64_t)max ? cnt : (uint64_t)max);
+            if (n && bt_pread(c, buf, out, n * 8) != 0) continue;
+            BOOL ok = YES;
+            for (int j = 0; j < n; j++)
+                if (!bt_ptr_ok(out[j])) { ok = NO; break; }
+            if (ok) return (int)cnt;
+        }
+    }
+    return -1;
+}
+
+static int bt_subviews(rc_pmb_ctx *c, uint64_t view, uint64_t *out, int max)
+{
+    uint64_t subs = bt_pread64(c, view + g_btSubviewsOff);
+    if (!subs) return 0;
+    return bt_array_elems(c, subs, out, max);
+}
+
 // ===========================================================================
 // BaitiaoHelper （白条助手）: hide / restore / corn-ify the home indicator.
 //
@@ -6316,10 +6488,10 @@ out:
 // ===========================================================================
 int rc_run_baitiao(int action)
 {
-    NSLog(@"[rc] BUILD baitiao-3-corn %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD baitiao-4-corn %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "hide" : action == 2 ? "corn" : "restore");
     {
-        NSString *ver = [NSString stringWithFormat:@"baitiao-3-corn %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"baitiao-4-corn %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
@@ -6497,10 +6669,21 @@ int rc_run_baitiao(int action)
     uint64_t app = appCls ? rc_msg(&s, appCls, "sharedApplication",
                                    0, 0, 0, 0, 0) : 0;
     uint64_t wins = app ? rc_msg(&s, app, "windows", 0, 0, 0, 0, 0) : 0;
-    uint64_t nwins = wins ? rc_msg(&s, wins, "count", 0, 0, 0, 0, 0) : 0;
-    NSLog(@"[rc] baitiao: app=%#llx windows=%#llx count=%llu",
-          app, wins, (unsigned long long)nwins);
-    if (!wins || nwins > 64) goto out_sess;
+    NSLog(@"[rc] baitiao: app=%#llx windows=%#llx", app, wins);
+    if (!wins) goto out_sess;
+    // baitiao-4: physmap-local search (see helpers above).
+    rc_pmb_ctx pmb;
+    memset(g_btPCachePage, 0, sizeof(g_btPCachePage));
+    memset(g_btPCachePhys, 0, sizeof(g_btPCachePhys));
+    if (!bt_calibrate() || rc_pmb_ctx_init(&pmb, task) != 0) {
+        NSLog(@"[rc] baitiao: physmap search unavailable, aborting");
+        goto out_sess;
+    }
+    uint64_t winElems[64];
+    int nwinsI = bt_array_elems(&pmb, wins, winElems, 64);
+    NSLog(@"[rc] baitiao: physmap windows count=%d", nwinsI);
+    if (nwinsI <= 0 || nwinsI > 64) goto out_sess;
+    uint64_t nwins = (uint64_t)nwinsI;
 
     // Per-window shallow BFS: the grabber lives near the top of its own
     // small overlay window, while other windows (home screen etc.) have
@@ -6508,7 +6691,7 @@ int rc_run_baitiao(int action)
     // window's root subview count, search smallest windows first, and cap
     // depth/visited per window. (baitiao-2 walked all windows interleaved
     // to depth 16 / 6000 visits and timed out before reaching it.)
-    enum { BT_QUEUE_MAX = 1024, BT_VISIT_PER_WIN = 300, BT_DEPTH_MAX = 6,
+    enum { BT_QUEUE_MAX = 8192, BT_VISIT_PER_WIN = 6000, BT_DEPTH_MAX = 14,
            BT_WIN_MAX = 64 };
     static uint64_t queueView[BT_QUEUE_MAX];
     static int queueDepth[BT_QUEUE_MAX];
@@ -6516,10 +6699,11 @@ int rc_run_baitiao(int action)
     uint64_t winSubs[BT_WIN_MAX];
     int nWin = 0;
     for (uint64_t i = 0; i < nwins && nWin < BT_WIN_MAX; i++) {
-        uint64_t w = rc_msg(&s, wins, "objectAtIndex:", 1, i, 0, 0, 0);
+        uint64_t w = winElems[i];
         if (!w) continue;
-        uint64_t subs = rc_msg(&s, w, "subviews", 0, 0, 0, 0, 0);
-        uint64_t n = subs ? rc_msg(&s, subs, "count", 0, 0, 0, 0, 0) : 9999;
+        static uint64_t probeBuf[512];
+        int nI = bt_subviews(&pmb, w, probeBuf, 512);
+        uint64_t n = nI < 0 ? 9999 : (uint64_t)nI;
         winPtr[nWin] = w; winSubs[nWin] = n; nWin++;
         NSLog(@"[rc] baitiao: win %d ptr=%#llx rootSubs=%llu",
               nWin - 1, w, (unsigned long long)n);
@@ -6549,13 +6733,9 @@ int rc_run_baitiao(int action)
                 }
                 sliceStart = rc_mono_now();
             }
-            BOOL isGrabber = NO;
-            if (grabberCls)
-                isGrabber = rc_msg(&s, view, "isKindOfClass:", 1,
-                                   grabberCls, 0, 0, 0) != 0;
-            else if (pillCls)
-                isGrabber = rc_msg(&s, view, "isKindOfClass:", 1, pillCls,
-                                   0, 0, 0) != 0;
+            BOOL isGrabber = grabberCls
+                ? bt_is_kind(&pmb, view, grabberCls)
+                : (pillCls && bt_is_kind(&pmb, view, pillCls));
             if (isGrabber) {
                 // Drop any corn view from a previous apply first, whichever
                 // action this is (tag 0xC04B = "corn" marker).
@@ -6635,15 +6815,13 @@ int rc_run_baitiao(int action)
                 continue;  // pill is inside; no need to descend
             }
             if (depth >= BT_DEPTH_MAX) continue;
-            uint64_t subs = rc_msg(&s, view, "subviews", 0, 0, 0, 0, 0);
-            if (!subs) continue;
-            uint64_t n = rc_msg(&s, subs, "count", 0, 0, 0, 0, 0);
-            if (n > 256) n = 256;
-            for (uint64_t i = 0; i < n; i++) {
-                uint64_t sub = rc_msg(&s, subs, "objectAtIndex:", 1, i,
-                                      0, 0, 0);
-                if (sub && qTail < BT_QUEUE_MAX) {
-                    queueView[qTail] = sub;
+            static uint64_t subBuf[512];
+            int nI = bt_subviews(&pmb, view, subBuf, 512);
+            if (nI <= 0) continue;
+            if (nI > 512) nI = 512;
+            for (int i = 0; i < nI; i++) {
+                if (subBuf[i] && qTail < BT_QUEUE_MAX) {
+                    queueView[qTail] = subBuf[i];
                     queueDepth[qTail] = depth + 1;
                     qTail++;
                 }
