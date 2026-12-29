@@ -1,0 +1,68 @@
+name: Build BaitiaoHelper IPA
+
+on:
+  push:
+    branches:
+      - baitiao-helper
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: baitiao-helper
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: |
+          set -x
+          sw_vers
+          xcodebuild -version
+          xcodebuild -list -project Terminus.xcodeproj || true
+      - name: Restore binary resources (stored as base64 text)
+        run: |
+          set -eux
+          for f in $(find . -name '*.b64' -not -path './.git/*'); do
+            base64 -D -i "$f" -o "${f%.b64}"
+            ls -la "${f%.b64}"
+          done
+      - name: Restore bundled kernelcache (iPhone14,5 / 24A435)
+        run: |
+          set -eux
+          # Real kernelcache, stored as base64 chunks, is bundled
+          # directly into the IPA. No runtime download, no manual swap.
+          cat resources/kernelcache.b64chunk.* | base64 -D -o resources/kernelcache
+          ls -la resources/kernelcache
+          test "$(stat -f%z resources/kernelcache)" = "21124071"
+          echo "b7cb26ea2475859c8bce35c9089143bc9256f16f27ba886fdd7c94f77d4f144e  resources/kernelcache" | shasum -a 256 -c -
+      - name: Build
+        run: |
+          set -o pipefail
+          xcodebuild -project Terminus.xcodeproj -scheme Terminus -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -sdk iphoneos -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 build 2>&1 | tee build.log
+      - name: Package IPA
+        run: |
+          set -eux
+          APP=$(find build -name Terminus.app -type d | head -1)
+          test -n "$APP"
+          test "$(stat -f%z "$APP/kernelcache")" = "21124071"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out && zip -r ../BaitiaoHelper.ipa Payload
+          ls -la ../BaitiaoHelper.ipa
+          unzip -l ../BaitiaoHelper.ipa | grep kernelcache
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BaitiaoHelper-ipa
+          path: baitiao-helper/BaitiaoHelper.ipa
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: baitiao-build-log
+          path: baitiao-helper/build.log
+          if-no-files-found: ignore
