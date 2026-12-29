@@ -1,0 +1,11 @@
+# Decoded from *.b64 by CI before building
+resources/*.hwx
+resources/kernelcache
+demo/app/revealer_squircle.png
+src/assets.xcassets/appicon.appiconset/terminus-1024.png
+build/
+out/
+*.ipa
+build.log
+demo/app/cornbar.png
+UI-preview.png
