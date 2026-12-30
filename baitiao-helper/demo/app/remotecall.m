@@ -6449,6 +6449,40 @@ static void bt_calibrate_array(const char *what, id arr, id s0, id s1, id s2)
     }
 }
 
+// baitiao-8: does the local object at `arr` look like an NSArray whose
+// first nwant elements are exactly want[]?  Uses the calibrated layouts
+// and safe reads only, so a guessed pointer is never dereferenced.
+static BOOL bt_local_arr_has(uint64_t arr, uint64_t *want, int nwant)
+{
+    if (!bt_ptr_ok(arr)) return NO;
+    uint64_t isa = 0;
+    if (!bt_local_read(arr, &isa, 8)) return NO;
+    isa &= 0x00007ffffffffff8ULL;
+    for (int i = 0; i < g_btArrN; i++) {
+        if (g_btArr[i].cls != isa) continue;
+        uint64_t buf = 0;
+        if (g_btArr[i].inlineOff >= 0) {
+            buf = arr + g_btArr[i].inlineOff;
+        } else if (!bt_local_read(arr + g_btArr[i].bufOff, &buf, 8) ||
+                   !bt_ptr_ok(buf)) {
+            continue;
+        }
+        if (g_btArr[i].countOff >= 0) {
+            uint64_t cnt = 0;
+            if (!bt_local_read(arr + g_btArr[i].countOff, &cnt, 8) ||
+                cnt < (uint64_t)nwant || cnt > 8192)
+                continue;
+        }
+        uint64_t elems[4] = { 0, 0, 0, 0 };
+        if (!bt_local_read(buf, elems, nwant * 8)) continue;
+        BOOL ok = YES;
+        for (int j = 0; j < nwant; j++)
+            if (elems[j] != want[j]) { ok = NO; break; }
+        if (ok) return YES;
+    }
+    return NO;
+}
+
 static BOOL bt_calibrate(void)
 {
     if (g_btArrN && g_btSubviewsOff >= 0) return YES;
@@ -6463,17 +6497,70 @@ static BOOL bt_calibrate(void)
     NSMutableArray *grown = [NSMutableArray array];
     [grown addObjectsFromArray:@[s0, s1, s2]];
     bt_calibrate_array("grown", grown, s0, s1, s2);
-    // UIView._subviews ivar offset via runtime introspection (local class,
-    // same layout in SpringBoard).
+    // UIView subviews storage offset (local class, same layout in
+    // SpringBoard).  baitiao-7 looked up the "_subviews" ivar by name and
+    // got subviewsOff=-1 on device (iOS 27.0/24A435: renamed or no longer
+    // exposed), aborting before the search.  baitiao-8: dump every ivar
+    // of UIView + superclasses for the log, then measure the offset
+    // empirically on a real local UIView, which does not care what the
+    // ivar is called.
     Class uv = objc_getClass("UIView");
-    unsigned n = 0;
-    Ivar *ivs = uv ? class_copyIvarList(uv, &n) : NULL;
-    for (unsigned i = 0; i < n; i++) {
-        const char *nm = ivar_getName(ivs[i]);
-        if (nm && !strcmp(nm, "_subviews"))
-            g_btSubviewsOff = (int)ivar_getOffset(ivs[i]);
+    int ivarOff = -1;
+    for (Class k = uv; k; k = class_getSuperclass(k)) {
+        unsigned n = 0;
+        Ivar *ivs = class_copyIvarList(k, &n);
+        for (unsigned i = 0; i < n; i++) {
+            const char *nm = ivar_getName(ivs[i]);
+            int off = (int)ivar_getOffset(ivs[i]);
+            NSLog(@"[rc] baitiao: ivar %s.%s off=%d",
+                  class_getName(k), nm ?: "(null)", off);
+            if (nm && (strstr(nm, "subview") || strstr(nm, "Subview")))
+                ivarOff = off;
+        }
+        if (ivs) free(ivs);
+        if (k == objc_getClass("NSObject")) break;
     }
-    if (ivs) free(ivs);
+    int empiricalOff = -1;
+    if (uv && g_btArrN > 0) {
+        UIView *parent = [[UIView alloc]
+            initWithFrame:CGRectMake(0, 0, 100, 100)];
+        UIView *c0 = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        UIView *c1 = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        UIView *c2 = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 10, 10)];
+        [parent addSubview:c0];
+        [parent addSubview:c1];
+        uint64_t want2[2] = { (uint64_t)(__bridge void *)c0,
+                              (uint64_t)(__bridge void *)c1 };
+        uint64_t want3[3] = { want2[0], want2[1],
+                              (uint64_t)(__bridge void *)c2 };
+        size_t inst = class_getInstanceSize(uv);
+        if (inst > 0x1000) inst = 0x1000;
+        int cand[16], ncand = 0;
+        for (size_t off = 8; off + 8 <= inst && ncand < 16; off += 8) {
+            uint64_t v = 0;
+            if (!bt_local_read((uint64_t)(__bridge void *)parent + off,
+                               &v, 8))
+                continue;
+            if (bt_local_arr_has(v, want2, 2)) cand[ncand++] = (int)off;
+        }
+        NSLog(@"[rc] baitiao: subviews empirical inst=%zu cand=%d "
+              "first=%d ivarOff=%d",
+              inst, ncand, ncand ? cand[0] : -1, ivarOff);
+        // Verify: adding a third child must show up in the same storage.
+        [parent addSubview:c2];
+        for (int i = 0; i < ncand && empiricalOff < 0; i++) {
+            uint64_t v = 0;
+            if (bt_local_read((uint64_t)(__bridge void *)parent + cand[i],
+                              &v, 8) &&
+                bt_local_arr_has(v, want3, 3))
+                empiricalOff = cand[i];
+        }
+        NSLog(@"[rc] baitiao: subviews empirical verified off=%d",
+              empiricalOff);
+        // Keep the probe views alive until the scan above is done.
+        if (!parent || !c0 || !c1 || !c2) empiricalOff = -1;
+    }
+    g_btSubviewsOff = empiricalOff >= 0 ? empiricalOff : ivarOff;
     NSLog(@"[rc] baitiao: calibrate arrLayouts=%d subviewsOff=%d",
           g_btArrN, g_btSubviewsOff);
     return g_btArrN > 0 && g_btSubviewsOff >= 0;
@@ -6507,6 +6594,7 @@ static int bt_array_elems(rc_pmb_ctx *c, uint64_t arr, uint64_t *out,
 
 static int bt_subviews(rc_pmb_ctx *c, uint64_t view, uint64_t *out, int max)
 {
+    if (g_btSubviewsOff < 0) return -1;
     uint64_t subs = bt_pread64(c, view + g_btSubviewsOff);
     if (!subs) return 0;
     return bt_array_elems(c, subs, out, max);
@@ -6530,10 +6618,10 @@ static int bt_subviews(rc_pmb_ctx *c, uint64_t view, uint64_t *out, int max)
 // ===========================================================================
 int rc_run_baitiao(int action)
 {
-    NSLog(@"[rc] BUILD baitiao-7-corn %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD baitiao-8-corn %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "hide" : action == 2 ? "corn" : "restore");
     {
-        NSString *ver = [NSString stringWithFormat:@"baitiao-7-corn %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"baitiao-8-corn %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
