@@ -6311,8 +6311,13 @@ out:
 // RemoteCall is only used afterwards to attach the corn view (~20 calls).
 // NSArray/UIView layouts are self-calibrated at runtime in our own process
 // (same iOS build), so no hard-coded userland offsets.
-typedef struct { uint64_t cls; int countOff; int bufOff; } bt_arr_layout;
-static bt_arr_layout g_btArr[4];
+// bufOff: offset of element-buffer pointer; inlineOff: offset of inline
+// element storage (__NSArrayI keeps elements inside the object itself, no
+// buffer pointer -- that is why baitiao-4 calibration found countOff=8 but
+// bufOff=-1).  Exactly one of the two is >= 0 for a usable layout.
+typedef struct { uint64_t cls; int countOff; int bufOff; int inlineOff; }
+    bt_arr_layout;
+static bt_arr_layout g_btArr[8];
 static int g_btArrN;
 static int g_btSubviewsOff = -1;
 // page-translation cache: page VA -> physmap VA
@@ -6394,35 +6399,70 @@ static BOOL bt_is_kind(rc_pmb_ctx *c, uint64_t obj, uint64_t target)
     return NO;
 }
 
-// Calibrate one NSArray flavour from a local instance with known contents.
-static void bt_calibrate_array(id arr, id s0, id s1, id s2)
+// Safe local read for calibration candidates: never dereference a guessed
+// pointer directly (baitiao-4 died doing that on the NSMutableArray pass).
+extern kern_return_t vm_read_overwrite(vm_map_t, vm_address_t, vm_size_t,
+                                       vm_address_t, vm_size_t *);
+static BOOL bt_local_read(uint64_t va, void *out, size_t len)
 {
-    if (g_btArrN >= 4) return;
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)va, len,
+                             (vm_address_t)out, &got) == KERN_SUCCESS &&
+           got == len;
+}
+
+// Calibrate one NSArray flavour from a local instance with known contents.
+static void bt_calibrate_array(const char *what, id arr, id s0, id s1, id s2)
+{
+    if (g_btArrN >= 8 || !arr) return;
     uint64_t *mem = (uint64_t *)(__bridge void *)arr;
-    bt_arr_layout lay = { mem[0] & 0x00007ffffffffff8ULL, -1, -1 };
-    for (int off = 8; off <= 0x38; off += 8) {
+    uint64_t want[3] = { (uint64_t)(__bridge void *)s0,
+                         (uint64_t)(__bridge void *)s1,
+                         (uint64_t)(__bridge void *)s2 };
+    bt_arr_layout lay = { mem[0] & 0x00007ffffffffff8ULL, -1, -1, -1 };
+    // dump candidate qwords first so a failure log shows what was scanned
+    NSLog(@"[rc] baitiao: arr scan %s cls=%#llx q=%#llx %#llx %#llx %#llx "
+          "%#llx %#llx %#llx %#llx", what, lay.cls,
+          mem[1], mem[2], mem[3], mem[4], mem[5], mem[6], mem[7], mem[8]);
+    for (int off = 8; off <= 0x40; off += 8) {
         uint64_t v = mem[off / 8];
         if (v == 3 && lay.countOff < 0) lay.countOff = off;
-        if (bt_ptr_ok(v)) {
-            uint64_t *buf = (uint64_t *)(uintptr_t)v;
-            if (buf[0] == (uint64_t)(__bridge void *)s0 &&
-                buf[1] == (uint64_t)(__bridge void *)s1 &&
-                buf[2] == (uint64_t)(__bridge void *)s2)
+        // inline storage: elements sit inside the object at this offset
+        if (lay.inlineOff < 0 && v == want[0] &&
+            mem[off / 8 + 1] == want[1] && mem[off / 8 + 2] == want[2])
+            lay.inlineOff = off;
+        // buffer pointer: verify contents via safe read, not dereference
+        if (lay.bufOff < 0 && bt_ptr_ok(v) && v != want[0]) {
+            uint64_t buf[3] = { 0, 0, 0 };
+            if (bt_local_read(v, buf, sizeof(buf)) &&
+                buf[0] == want[0] && buf[1] == want[1] && buf[2] == want[2])
                 lay.bufOff = off;
         }
     }
-    NSLog(@"[rc] baitiao: arr layout cls=%#llx countOff=%d bufOff=%d",
-          lay.cls, lay.countOff, lay.bufOff);
-    if (lay.bufOff >= 0) g_btArr[g_btArrN++] = lay;
+    NSLog(@"[rc] baitiao: arr layout %s cls=%#llx countOff=%d bufOff=%d "
+          "inlineOff=%d", what, lay.cls, lay.countOff, lay.bufOff,
+          lay.inlineOff);
+    if (lay.bufOff >= 0 || lay.inlineOff >= 0) {
+        for (int i = 0; i < g_btArrN; i++)
+            if (g_btArr[i].cls == lay.cls) return;  // already known
+        g_btArr[g_btArrN++] = lay;
+    }
 }
 
 static BOOL bt_calibrate(void)
 {
     if (g_btArrN && g_btSubviewsOff >= 0) return YES;
     id s0 = [NSObject new], s1 = [NSObject new], s2 = [NSObject new];
-    bt_calibrate_array(@[s0, s1, s2], s0, s1, s2);
-    bt_calibrate_array([NSMutableArray arrayWithObjects:s0, s1, s2, nil],
+    bt_calibrate_array("literal", @[s0, s1, s2], s0, s1, s2);
+    bt_calibrate_array("mutable",
+                       [NSMutableArray arrayWithObjects:s0, s1, s2, nil],
                        s0, s1, s2);
+    bt_calibrate_array("copy",
+                       [[NSMutableArray arrayWithObjects:s0, s1, s2, nil]
+                           copy], s0, s1, s2);
+    NSMutableArray *grown = [NSMutableArray array];
+    [grown addObjectsFromArray:@[s0, s1, s2]];
+    bt_calibrate_array("grown", grown, s0, s1, s2);
     // UIView._subviews ivar offset via runtime introspection (local class,
     // same layout in SpringBoard).
     Class uv = objc_getClass("UIView");
@@ -6448,7 +6488,9 @@ static int bt_array_elems(rc_pmb_ctx *c, uint64_t arr, uint64_t *out,
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < g_btArrN; i++) {
             if (pass == 0 && g_btArr[i].cls != isa) continue;
-            uint64_t buf = bt_pread64(c, arr + g_btArr[i].bufOff);
+            uint64_t buf = g_btArr[i].inlineOff >= 0
+                ? arr + g_btArr[i].inlineOff
+                : bt_pread64(c, arr + g_btArr[i].bufOff);
             uint64_t cnt = g_btArr[i].countOff >= 0
                 ? bt_pread64(c, arr + g_btArr[i].countOff) : 0;
             if (!bt_ptr_ok(buf) || cnt > 8192) continue;
@@ -6488,10 +6530,10 @@ static int bt_subviews(rc_pmb_ctx *c, uint64_t view, uint64_t *out, int max)
 // ===========================================================================
 int rc_run_baitiao(int action)
 {
-    NSLog(@"[rc] BUILD baitiao-4-corn %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD baitiao-5-corn %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "hide" : action == 2 ? "corn" : "restore");
     {
-        NSString *ver = [NSString stringWithFormat:@"baitiao-4-corn %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"baitiao-5-corn %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
