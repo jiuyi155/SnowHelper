@@ -6530,10 +6530,10 @@ static int bt_subviews(rc_pmb_ctx *c, uint64_t view, uint64_t *out, int max)
 // ===========================================================================
 int rc_run_baitiao(int action)
 {
-    NSLog(@"[rc] BUILD baitiao-6-corn %s %s (%s)", __DATE__, __TIME__,
+    NSLog(@"[rc] BUILD baitiao-7-corn %s %s (%s)", __DATE__, __TIME__,
           action == 0 ? "hide" : action == 2 ? "corn" : "restore");
     {
-        NSString *ver = [NSString stringWithFormat:@"baitiao-6-corn %s %s\n",
+        NSString *ver = [NSString stringWithFormat:@"baitiao-7-corn %s %s\n",
                                                    __DATE__, __TIME__];
         [[ver dataUsingEncoding:NSUTF8StringEncoding]
             writeToFile:[NSHomeDirectory()
@@ -6571,6 +6571,23 @@ int rc_run_baitiao(int action)
     }
     if (nthreads < 1 || !tro) return -1;
 
+    // baitiao-7 hard preflight (v6 panicked after install patch on a
+    // fresh boot where SpringBoard was pid=37): never install/patch
+    // unless the target is provably the live SpringBoard.  A low pid
+    // alone is NOT wrong after reboot, so identity is proven by
+    // p_comm re-read + live kern.proc.all pid match, not pid range.
+    {
+        int commOk = rc_proc_comm_check(proc, "SpringBoard");
+        int32_t livePid = rc_live_pid_by_name("SpringBoard");
+        NSLog(@"[rc] baitiao: preflight commOk=%d pid=%u livePid=%d threads=%d taskOk=%d",
+              commOk, pid, livePid, nthreads, rc_kptr_ok(task));
+        if (commOk != 1 || pid <= 1 || nthreads < 4 || !rc_kptr_ok(task) ||
+            (livePid > 0 && livePid != (int32_t)pid)) {
+            NSLog(@"[rc] baitiao: preflight FAILED, aborting before install (no patch)");
+            return -1;
+        }
+    }
+
     // baitiao-6: resolve remote-call targets from their owning system
     // libraries, not RTLD_DEFAULT.  In baitiao-5 dlsym(RTLD_DEFAULT,
     // "malloc") returned 0x186798c18 (vs 0x191fd0c18 in v2-v4) -- a
@@ -6594,6 +6611,26 @@ int rc_run_baitiao(int action)
     uint64_t rectHGetFn = BT_SYM(cgLib, "CGRectGetHeight");
     NSLog(@"[rc] baitiao: sym malloc=%#llx memset=%#llx msgSend=%#llx setjmp=%#llx",
           mallocFn, memsetFn, g_rcMsgSend, setjmpFn);
+    // baitiao-7: shared-cache addresses legitimately drift per boot
+    // (v2-v4 malloc 0x191fd0c18 on slide 0x29b30000 boot; v6
+    // 0x19683cc18 after reboot) -- the cache slide is system-wide, so
+    // own-process addresses stay valid in SpringBoard.  What must not
+    // drift is the owning image: verify via dladdr and abort otherwise.
+    {
+        Dl_info mi = {0}, oi = {0};
+        int mok = mallocFn && dladdr((void *)(uintptr_t)mallocFn, &mi) &&
+                  mi.dli_fname &&
+                  (strstr(mi.dli_fname, "libSystem") ||
+                   strstr(mi.dli_fname, "libsystem_"));
+        int ook = g_rcMsgSend && dladdr((void *)(uintptr_t)g_rcMsgSend, &oi) &&
+                  oi.dli_fname && strstr(oi.dli_fname, "libobjc");
+        NSLog(@"[rc] baitiao: symimg malloc=%s msgSend=%s",
+              mi.dli_fname ?: "(null)", oi.dli_fname ?: "(null)");
+        if (!mok || !ook) {
+            NSLog(@"[rc] baitiao: symbol image check FAILED, aborting before install");
+            return -1;
+        }
+    }
     uint64_t sbConsumeFn = (uint64_t)(uintptr_t)dlsym(RTLD_DEFAULT,
                                             "sandbox_extension_consume");
     void *sbLib = dlopen("/usr/lib/libsystem_sandbox.dylib", RTLD_NOW);
